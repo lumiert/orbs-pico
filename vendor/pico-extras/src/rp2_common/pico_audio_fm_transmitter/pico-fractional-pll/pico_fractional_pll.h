@@ -30,6 +30,7 @@ typedef struct pico_fractional_pll_instance_t {
   uint32_t postdiv2;
   uint32_t clkdiv;
   uint32_t freq_delta;
+  uint32_t reference_divider;
 } pico_fractional_pll_instance_t;
 
 int pico_fractional_pll_init(PLL pll, uint gpio, uint32_t freq_range_min, uint32_t freq_range_max, enum gpio_drive_strength drive_strength, enum gpio_slew_rate slew_rate);

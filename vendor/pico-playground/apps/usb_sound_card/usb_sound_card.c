@@ -15,7 +15,9 @@
 #elif USE_AUDIO_FM_TRANSMITTER
 #include "pico/audio_fm_transmitter.h"
 #include "fm_audio_processing.h"
+#include "fm_audio_config.h"
 #include "hardware/pll.h"
+#include "hardware/sync.h"
 #endif
 #include "pico/multicore.h"
 #include "hardware/clocks.h"
@@ -72,7 +74,7 @@ struct audio_device_config {
         USB_Audio_StdDescriptor_Interface_AS_t streaming;
         struct __packed {
             USB_Audio_StdDescriptor_Format_t core;
-            USB_Audio_SampleFreq_t freqs[2];
+            USB_Audio_SampleFreq_t freqs[1];
         } format;
     } as_audio;
     struct __packed {
@@ -190,8 +192,7 @@ static const struct audio_device_config audio_device_config = {
                                 .bSampleFrequencyType = count_of(audio_device_config.as_audio.format.freqs),
                         },
                         .freqs = {
-                                AUDIO_SAMPLE_FREQ(44100),
-                                AUDIO_SAMPLE_FREQ(48000)
+                                AUDIO_SAMPLE_FREQ(44100)
                         },
                 },
         },
@@ -271,13 +272,83 @@ static struct {
 
 static struct audio_buffer_pool *producer_pool;
 
+#if USE_AUDIO_FM_TRANSMITTER
+enum {
+    USB_AUDIO_QUEUE_FRAMES = 1024,
+    USB_AUDIO_BATCH_FRAMES = AUDIO_MAX_PACKET_SIZE(AUDIO_FREQ_MAX) / 4 + 1,
+};
+
+typedef struct {
+    int16_t left;
+    int16_t right;
+} UsbAudioFrame;
+
+static UsbAudioFrame usb_audio_queue[USB_AUDIO_QUEUE_FRAMES];
+static volatile uint32_t usb_audio_read, usb_audio_write;
+static volatile uint32_t usb_audio_reset_position, usb_audio_generation;
+static uint32_t usb_audio_applied_generation;
+
+static void enqueue_usb_audio(const int16_t *samples, uint32_t frames) {
+    const uint32_t write = usb_audio_write;
+    if (frames > USB_AUDIO_QUEUE_FRAMES - (write - usb_audio_read)) return;
+
+    for (uint32_t i = 0; i < frames; ++i) {
+        UsbAudioFrame *frame = &usb_audio_queue[(write + i) & (USB_AUDIO_QUEUE_FRAMES - 1)];
+        frame->left = samples[2 * i];
+        frame->right = samples[2 * i + 1];
+    }
+    __dmb();
+    usb_audio_write = write + frames;
+}
+
+static void request_usb_audio_reset(void) {
+    usb_audio_reset_position = usb_audio_write;
+    ++usb_audio_generation;
+}
+
+static bool process_usb_audio(void) {
+    const uint32_t irq_state = save_and_disable_interrupts();
+    const uint32_t generation = usb_audio_generation;
+    const uint32_t rate = audio_state.freq;
+    const uint16_t volume = audio_state.vol_mul;
+    const bool mute = audio_state.mute;
+    if (generation != usb_audio_applied_generation) {
+        usb_audio_read = usb_audio_reset_position;
+    }
+    restore_interrupts(irq_state);
+
+    if (generation != usb_audio_applied_generation) {
+        fm_audio_processing_reset(rate);
+        audio_fm_transmitter_reset_stream(rate);
+        usb_audio_applied_generation = generation;
+    }
+
+    const uint32_t read = usb_audio_read;
+    uint32_t frames = usb_audio_write - read;
+    if (!frames) return false;
+    if (frames > USB_AUDIO_BATCH_FRAMES) frames = USB_AUDIO_BATCH_FRAMES;
+
+    int16_t out[USB_AUDIO_BATCH_FRAMES];
+    for (uint32_t i = 0; i < frames; ++i) {
+        UsbAudioFrame frame = usb_audio_queue[(read + i) & (USB_AUDIO_QUEUE_FRAMES - 1)];
+        out[i] = fm_audio_process_frame(frame.left, frame.right, volume, mute);
+    }
+    __dmb();
+    usb_audio_read = read + frames;
+    if (generation == usb_audio_generation) {
+        audio_fm_transmitter_submit(out, frames);
+    }
+    return true;
+}
+#endif
+
 static void _as_audio_packet(struct usb_endpoint *ep) {
     assert(ep->current_transfer);
     struct usb_buffer *usb_buffer = usb_current_out_packet_buffer(ep);
     DEBUG_PINS_SET(audio_timing, 1);
     int16_t *in = (int16_t *) usb_buffer->data;
-    uint16_t vol_mul = audio_state.vol_mul;
 #if USE_AUDIO_I2S
+    uint16_t vol_mul = audio_state.vol_mul;
     // todo deal with blocking correctly
     struct audio_buffer *audio_buffer = take_audio_buffer(producer_pool, true);
     DEBUG_PINS_CLR(audio_timing, 1);
@@ -290,13 +361,8 @@ static void _as_audio_packet(struct usb_endpoint *ep) {
     }
     give_audio_buffer(producer_pool, audio_buffer);
 #elif USE_AUDIO_FM_TRANSMITTER
-    int16_t out[AUDIO_MAX_PACKET_SIZE(AUDIO_FREQ_MAX) / 4 + 1];
-    uint32_t frames = usb_buffer->data_len / 4;
-    for (uint32_t i = 0; i < frames; ++i) {
-        out[i] = fm_audio_process_frame(in[2 * i], in[2 * i + 1], vol_mul, audio_state.mute);
-    }
-
-    audio_fm_transmitter_submit(out, frames);
+    enqueue_usb_audio(in, usb_buffer->data_len / 4);
+    DEBUG_PINS_CLR(audio_timing, 1);
 #endif
     // keep on truckin'
     usb_grow_transfer(ep->current_transfer, 1);
@@ -330,7 +396,12 @@ static void _as_sync_packet(struct usb_endpoint *ep) {
 
 static const struct usb_transfer_type as_transfer_type = {
         .on_packet = _as_audio_packet,
+#if USE_AUDIO_FM_TRANSMITTER
+        // Arm both hardware buffers before the first isochronous OUT packet.
+        .initial_packet_count = 2,
+#else
         .initial_packet_count = 1,
+#endif
 };
 
 static const struct usb_transfer_type as_sync_transfer_type = {
@@ -448,17 +519,15 @@ extern uint32_t g_current_sample_freq;
 static void _audio_reconfigure() {
     switch (audio_state.freq) {
         case 44100:
-        case 48000:
             break;
         default:
             audio_state.freq = 44100;
     }
+#if USE_AUDIO_FM_TRANSMITTER
+    request_usb_audio_reset();
+#else
     // todo hack overwriting const
     ((struct audio_format *) producer_pool->format)->sample_freq = audio_state.freq;
-#if USE_AUDIO_FM_TRANSMITTER
-    // hack
-    fm_audio_processing_reset(audio_state.freq);
-    audio_fm_transmitter_reset_stream(audio_state.freq);
 #endif
 }
 
@@ -516,8 +585,7 @@ static bool as_set_alternate(struct usb_interface *interface, uint alt) {
     assert(interface == &as_op_interface);
 #if USE_AUDIO_FM_TRANSMITTER
     if (alt == 0) {
-        audio_fm_transmitter_reset_stream(audio_state.freq);
-        fm_audio_processing_reset(audio_state.freq);
+        request_usb_audio_reset();
     }
 #endif
     usb_warn("SET ALTERNATE %d\n", alt);
@@ -710,9 +778,22 @@ int main(void) {
 #if USE_AUDIO_I2S
     multicore_launch_core1(core1_worker);
 #elif USE_AUDIO_FM_TRANSMITTER
+    if (!audio_fm_transmitter_set_peak_deviation(FM_AUDIO_PEAK_DEVIATION_HZ)) {
+        panic("Invalid FM peak deviation");
+    }
+    if (!audio_fm_transmitter_set_idle_mute(FM_AUDIO_IDLE_MUTE_MS)) {
+        panic("Invalid idle mute timeout");
+    }
     audio_fm_transmitter_set_enabled(true);
 #endif
     printf("HAHA %04x %04x %04x %04x\n", MIN_VOLUME, DEFAULT_VOLUME, MAX_VOLUME, VOLUME_RESOLUTION);
-    // MSD is irq driven
-    while (1) __wfi();
+    while (1) {
+#if USE_AUDIO_FM_TRANSMITTER
+#if FM_AUDIO_IDLE_MUTE_MS > 0
+        audio_fm_transmitter_poll_output();
+#endif
+        if (process_usb_audio()) continue;
+#endif
+        __wfi();
+    }
 }

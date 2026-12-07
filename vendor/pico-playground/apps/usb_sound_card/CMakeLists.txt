@@ -40,7 +40,7 @@ if (TARGET pico_audio_fm_transmitter)
 
     target_compile_definitions(usb_sound_card_fm_transmitter PRIVATE
             # AUDIO_FREQ_MAX=24000
-            AUDIO_FREQ_MAX=48000
+            AUDIO_FREQ_MAX=44100
 
             # ours are zero based, so say so
             PICO_USBDEV_USE_ZERO_BASED_INTERFACES=1

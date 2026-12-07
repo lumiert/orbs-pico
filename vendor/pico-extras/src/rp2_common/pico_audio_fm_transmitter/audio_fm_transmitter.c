@@ -180,20 +180,24 @@ static void __isr __time_critical_func(audio_fm_transmitter_dma_irq_handler)()
 // USB publishes complete packets. PWM is the sole reader and runs at a fixed sample rate.
 enum {
     FIFO_SIZE = 2048,
-    PREFILL = 512,
+    PREFILL = 256,
     FADE_SAMPLES = 64,
     PHASE_ONE = 65536,
     MAX_RATE_TRIM = 512,
 };
 static int16_t fifo[FIFO_SIZE];
 static volatile uint32_t read_pos, write_pos;
-static volatile uint32_t step_q16 = PHASE_ONE;
+static uint32_t step_q16 = PHASE_ONE;
 static int32_t fill_average_q8 = PREFILL * 256;
 static uint32_t phase_q16;
 static int32_t last_sample;
 static unsigned fade;
 static bool playing;
+static bool stream_started;
 static unsigned period_remainder;
+static uint32_t idle_timeout_us;
+static uint32_t last_activity_us;
+static bool rf_output_enabled;
 
 void audio_fm_transmitter_reset_stream(uint32_t rate) {
     uint32_t irq_state = save_and_disable_interrupts();
@@ -205,21 +209,50 @@ void audio_fm_transmitter_reset_stream(uint32_t rate) {
     last_sample = 0;
     fade = 0;
     playing = false;
+    stream_started = false;
     period_remainder = 0;
     restore_interrupts(irq_state);
+}
+
+static void set_rf_output(bool enabled) {
+    if (enabled == rf_output_enabled) return;
+    pico_fractional_pll_enable_output(enabled);
+    rf_output_enabled = enabled;
+}
+
+bool audio_fm_transmitter_set_idle_mute(uint32_t timeout_ms) {
+    if (audio_enabled || timeout_ms > 10000) return false;
+    idle_timeout_us = timeout_ms * 1000u;
+    return true;
+}
+
+void audio_fm_transmitter_poll_output(void) {
+    if (idle_timeout_us && rf_output_enabled &&
+        time_us_32() - last_activity_us >= idle_timeout_us) {
+        set_rf_output(false);
+    }
 }
 
 void audio_fm_transmitter_submit(const int16_t *samples, uint32_t count) {
     const uint32_t start = write_pos;
     const uint32_t fill = start - read_pos;
     if (count > FIFO_SIZE - fill) return;
-    for (uint32_t i = 0; i < count; ++i)
+
+    bool signal_present = false;
+    for (uint32_t i = 0; i < count; ++i) {
         fifo[(start + i) & (FIFO_SIZE - 1)] = samples[i];
+        if (idle_timeout_us && (samples[i] > 16 || samples[i] < -16)) signal_present = true;
+    }
+    if (idle_timeout_us && signal_present && audio_enabled) {
+        last_activity_us = time_us_32();
+        // Wake the RF output before publishing the first audible batch to PWM.
+        set_rf_output(true);
+    }
     __dmb();
     write_pos = start + count;
 
-    // Average roughly 64 ms of queue measurements so USB packet timing
-    // cannot directly change the audio rate. Only trim clock drift.
+    // Average queue measurements so USB packet timing does not directly
+    // change the resampling ratio. Only trim residual clock drift.
     const int32_t fill_q8 = (int32_t)(fill + count) * 256;
     fill_average_q8 += (fill_q8 - fill_average_q8) / 64;
     int32_t trim = (fill_average_q8 - PREFILL * 256) / 128;
@@ -236,14 +269,12 @@ static int32_t next_audio_sample(void) {
             --fade;
             return last_sample * (int32_t)fade / FADE_SAMPLES;
         }
-        if (fill < PREFILL) return 0;
+        if ((!stream_started && fill < PREFILL) || fill < 2) return 0;
         playing = true;
-        phase_q16 = 0;
+        stream_started = true;
     }
-
     int32_t first = fifo[read_pos & (FIFO_SIZE - 1)];
     int32_t second = fifo[(read_pos + 1) & (FIFO_SIZE - 1)];
-    // Q15 interpolation keeps the product of two int16 samples in int32.
     last_sample = first + (((second - first) * (int32_t)(phase_q16 >> 1)) >> 15);
     uint32_t phase = phase_q16 + step_q16;
     read_pos += phase >> 16;
@@ -254,7 +285,7 @@ static int32_t next_audio_sample(void) {
 
 static uint32_t g_transmit_freq_base_hz = 87900000;
 
-#define FM_PEAK_DEVIATION_HZ 30000
+static int32_t fm_peak_deviation_hz = 30000;
 
 static void __isr __time_critical_func(pwm_wrap_callback)()
 {
@@ -272,7 +303,7 @@ static void __isr __time_critical_func(pwm_wrap_callback)()
         }
     }
     pwm_set_wrap(1, ticks - 1);
-    int32_t deviation = (next_audio_sample() * FM_PEAK_DEVIATION_HZ) >> 15;
+    int32_t deviation = (next_audio_sample() * fm_peak_deviation_hz) >> 15;
     pico_fractional_pll_set_freq_u32(g_transmit_freq_base_hz + deviation);
 }
 
@@ -393,6 +424,14 @@ const audio_format_t *audio_fm_transmitter_setup(const audio_format_t *intended_
     return intended_audio_format;
 }
 
+bool audio_fm_transmitter_set_peak_deviation(uint32_t deviation_hz)
+{
+    // At most 65 kHz keeps multiplication by a signed PCM sample within int32_t.
+    if (audio_enabled || deviation_hz == 0 || deviation_hz > 65000) return false;
+    fm_peak_deviation_hz = (int32_t)deviation_hz;
+    return true;
+}
+
 void audio_fm_transmitter_set_enabled(bool enabled)
 {
     if (enabled != audio_enabled)
@@ -422,8 +461,8 @@ void audio_fm_transmitter_set_enabled(bool enabled)
         }
 
         if (enabled) {
-            uint32_t freq_low = g_transmit_freq_base_hz - FM_PEAK_DEVIATION_HZ;
-            uint32_t freq_high = g_transmit_freq_base_hz + FM_PEAK_DEVIATION_HZ;
+            uint32_t freq_low = g_transmit_freq_base_hz - fm_peak_deviation_hz;
+            uint32_t freq_high = g_transmit_freq_base_hz + fm_peak_deviation_hz;
             uint32_t freq_center = g_transmit_freq_base_hz;
             if (pico_fractional_pll_init(pll_sys, CLOCK_GPOUT0_PIN, freq_low, freq_high, GPIO_DRIVE_STRENGTH_12MA, GPIO_SLEW_RATE_FAST) != 0) {
                 // ahhhh, the specified frequency range (freq_low ~ freq_high) cannot be within the two PLL divider values
@@ -431,7 +470,7 @@ void audio_fm_transmitter_set_enabled(bool enabled)
                 while (1) { }
             }
             pico_fractional_pll_set_freq_u32(freq_center);
-            pico_fractional_pll_enable_output(true);
+            set_rf_output(idle_timeout_us == 0);
 
             uint slice_num = 1;
             // Mask our slice's IRQ output into the PWM block's single interrupt line,
@@ -450,7 +489,7 @@ void audio_fm_transmitter_set_enabled(bool enabled)
         else {
             irq_set_enabled(PWM_IRQ_WRAP, false);
             audio_fm_transmitter_reset_stream(g_current_sample_freq);
-            pico_fractional_pll_enable_output(false);
+            set_rf_output(false);
             pico_fractional_pll_deinit();
         }
 #endif

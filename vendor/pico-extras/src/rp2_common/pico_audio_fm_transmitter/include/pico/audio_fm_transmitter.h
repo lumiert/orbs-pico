@@ -169,6 +169,14 @@ void audio_fm_transmitter_submit(const int16_t *samples, uint32_t count);
 
 extern void audio_fm_transmitter_set_enabled(bool enabled);
 
+// Configure before enabling the transmitter. Returns false for invalid ranges.
+bool audio_fm_transmitter_set_peak_deviation(uint32_t deviation_hz);
+
+// Optional RF muting on digital silence. Configure before enabling the transmitter.
+bool audio_fm_transmitter_set_idle_mute(uint32_t timeout_ms);
+// Call from the same foreground loop that submits audio.
+void audio_fm_transmitter_poll_output(void);
+
 /*! \brief Set the FM_TRANSMITTER correction mode
  *  \ingroup pico_audio_fm_transmitter
  *

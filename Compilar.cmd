@@ -58,12 +58,20 @@ if not defined PICO_SDK_PATH (
 )
 set "PICO_EXTRAS_PATH=%CD%\vendor\pico-extras"
 
-set "build_dir=build\%short_drive:~0,1%"
-cmake -S vendor/pico-playground -B "%build_dir%" -G Ninja -DPICO_BOARD=pico -DPICO_NO_PICOTOOL=1 -DCMAKE_BUILD_TYPE=Release || exit /b 1
+if not defined BUILD_TYPE set "BUILD_TYPE=Release"
+set "build_suffix=%short_drive:~0,1%"
+set "uf2_name=Orbs-Pico.uf2"
+if /I "%BUILD_TYPE%"=="Debug" (
+    set "build_suffix=%build_suffix%-Debug"
+    set "uf2_name=Orbs-Pico-Debug.uf2"
+)
+set "build_dir=build\%build_suffix%"
+cmake -S vendor/pico-playground -B "%build_dir%" -G Ninja -DPICO_BOARD=pico -DPICO_NO_PICOTOOL=1 -DCMAKE_BUILD_TYPE=%BUILD_TYPE% || exit /b 1
+if defined CLEAN_BUILD cmake --build "%build_dir%" --target clean --parallel || exit /b 1
 cmake --build "%build_dir%" --target usb_sound_card_fm_transmitter --parallel || exit /b 1
 if not exist dist mkdir dist
-elf2uf2.exe "%build_dir%\apps\usb_sound_card\usb_sound_card_fm_transmitter.elf" "dist\Orbs-Pico.uf2" || exit /b 1
-echo Firmware salvo em "%project_dir%\dist\Orbs-Pico.uf2"
+elf2uf2.exe "%build_dir%\apps\usb_sound_card\usb_sound_card_fm_transmitter.elf" "dist\%uf2_name%" || exit /b 1
+echo Firmware salvo em "%project_dir%\dist\%uf2_name%"
 exit /b 0
 
 :find_visual_studio

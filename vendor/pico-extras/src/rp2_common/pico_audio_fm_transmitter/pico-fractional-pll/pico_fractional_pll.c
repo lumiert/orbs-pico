@@ -30,11 +30,9 @@ static const uint32_t vco_freq_min = 750000000;   // 63
 
 static const uint32_t foutpostdiv_freq_max = 150000000; //133000000;
 
-static const uint32_t fbdiv_max = vco_freq_max / xo_freq;
-static const uint32_t fbdiv_min = (vco_freq_min + (xo_freq - 1)) / xo_freq;
-
 static pico_fractional_pll_instance_t pico_fractional_pll_instance;
 static uint64_t freq_to_increment_q16;
+static uint32_t exact_midpoint_hz;
 
 enum core1_state_t {
   core1_state_not_started = 0,
@@ -72,7 +70,15 @@ int pico_fractional_pll_init(PLL pll, uint gpio, uint32_t freq_range_min, uint32
   }
 
   // Calculate once to avoid a 64-bit division on every audio sample.
-  freq_to_increment_q16 = (UINT64_C(1) << 48) / pico_fractional_pll_instance.freq_delta;
+  const pico_fractional_pll_instance_t *instance = &pico_fractional_pll_instance;
+  uint32_t reference = xo_freq / instance->reference_divider;
+  uint32_t midpoint_vco = reference * instance->fbdiv_low + reference / 2;
+  exact_midpoint_hz = midpoint_vco % instance->div == 0 ? midpoint_vco / instance->div : 0;
+  if (exact_midpoint_hz) {
+    freq_to_increment_q16 = ((UINT64_C(1) << 48) * instance->div) / reference;
+  } else {
+    freq_to_increment_q16 = (UINT64_C(1) << 48) / instance->freq_delta;
+  }
 
   uint gpclk;
   uint src;
@@ -102,7 +108,8 @@ int pico_fractional_pll_init(PLL pll, uint gpio, uint32_t freq_range_min, uint32
   pico_fractional_pll_enable_output(false);
 
   pico_fractional_pll_instance.acc_increment = 0x80000000;
-  pll_init(pll, 1, (xo_freq * pico_fractional_pll_instance.fbdiv_low), pico_fractional_pll_instance.postdiv1, pico_fractional_pll_instance.postdiv2);
+  pll_init(pll, instance->reference_divider, reference * instance->fbdiv_low,
+           instance->postdiv1, instance->postdiv2);
 
   launch_core1();
 
@@ -175,11 +182,17 @@ void pico_fractional_pll_set_slew_rate(enum gpio_slew_rate slew_rate)
 
 void pico_fractional_pll_set_freq_u32(uint32_t freq)
 {
-  if (freq < pico_fractional_pll_instance.freq_low) {
+  if (freq <= pico_fractional_pll_instance.freq_low) {
     pico_fractional_pll_instance.acc_increment = 0;
   }
   else if (freq >= pico_fractional_pll_instance.freq_high) {
     pico_fractional_pll_instance.acc_increment = 0xffffffff;
+  }
+  else if (exact_midpoint_hz) {
+    // Zero audio deviation must yield exactly 50% duty, not a rounded fraction.
+    int32_t offset = (int32_t)freq - (int32_t)exact_midpoint_hz;
+    int32_t delta = ((int64_t)offset * (int64_t)freq_to_increment_q16) >> 16;
+    pico_fractional_pll_instance.acc_increment = UINT32_C(0x80000000) + delta;
   }
   else {
     uint32_t offset = freq - pico_fractional_pll_instance.freq_low;
@@ -274,35 +287,40 @@ static bool is_div_possible(uint32_t vco_freq, uint32_t div, uint32_t *o_postdiv
     return false;
 }
 
-static bool calculate_pll_divider(pico_fractional_pll_instance_t *instance, uint32_t freq_range_min, uint32_t freq_range_max)
+static bool try_reference_divider(pico_fractional_pll_instance_t *instance,
+                                  uint32_t freq_range_min, uint32_t freq_range_max,
+                                  uint32_t reference_divider, bool require_midpoint)
 {
-  for (int pass = 0; pass < 2; pass++) {
+  uint32_t reference = xo_freq / reference_divider;
+  uint32_t fbdiv_max = vco_freq_max / reference;
+  uint32_t fbdiv_min = (vco_freq_min + reference - 1) / reference;
+  uint32_t target = freq_range_min + (freq_range_max - freq_range_min) / 2;
+  for (int pass = require_midpoint ? 1 : 0; pass < 2; pass++) {
     for (uint32_t fbdiv_high = fbdiv_max; fbdiv_high > fbdiv_min; fbdiv_high--) {
       uint32_t fbdiv_low = fbdiv_high - 1;
 
-      uint32_t vco_freq_low = xo_freq * fbdiv_low;
-      uint32_t vco_freq_high = xo_freq * fbdiv_high;
+      uint32_t vco_freq_low = reference * fbdiv_low;
+      uint32_t vco_freq_high = reference * fbdiv_high;
 
       uint32_t div_low = (vco_freq_low + (freq_range_min - 1)) / freq_range_min;
       uint32_t div_high = vco_freq_high / freq_range_max;
 
-      uint32_t div_freq_low = vco_freq_low / div_low;
-      uint32_t div_freq_high = vco_freq_high / div_high;
-
-      if (div_low != div_high) {
+      if (!div_high || div_low != div_high) {
         // only supports single div value for entire range
         continue;
       }
 
       uint32_t div = div_high;
+      if (require_midpoint &&
+          (vco_freq_low + reference / 2 != (uint64_t)target * div)) continue;
       uint32_t postdiv1, postdiv2, clkdiv;
       if (is_div_possible(vco_freq_high, div, &postdiv1, &postdiv2, &clkdiv) == false) {
         // couldn't find any valid combination of postdiv1 and postdiv2
         continue;
       }
 
-      div_freq_low = vco_freq_low / div;
-      div_freq_high = vco_freq_high / div;
+      uint32_t div_freq_low = vco_freq_low / div;
+      uint32_t div_freq_high = vco_freq_high / div;
 
       if ((vco_freq_low % div) != 0 || (vco_freq_high % div) != 0) {
         // div_freq_low or div_freq_high is not integer number
@@ -323,12 +341,25 @@ static bool calculate_pll_divider(pico_fractional_pll_instance_t *instance, uint
       instance->postdiv2 = postdiv2;
       instance->clkdiv = clkdiv;
       instance->freq_delta = div_freq_high - div_freq_low;
+      instance->reference_divider = reference_divider;
       instance->acc_increment = 0;
       return true;
     }
   }
 
   return false;
+}
+
+static bool calculate_pll_divider(pico_fractional_pll_instance_t *instance,
+                                  uint32_t freq_range_min, uint32_t freq_range_max)
+{
+  if (!freq_range_min || freq_range_min >= freq_range_max) return false;
+  // Keep the PLL reference at the 12 MHz crystal rate used to synchronize
+  // the PDM update timer. Prefer an exact midpoint for a zero-DC carrier.
+  return try_reference_divider(instance, freq_range_min, freq_range_max, 1, true)
+      || try_reference_divider(instance, freq_range_min, freq_range_max, 1, false)
+      || try_reference_divider(instance, freq_range_min, freq_range_max, 2, true)
+      || try_reference_divider(instance, freq_range_min, freq_range_max, 2, false);
 }
 
 void core1_systick_callback(void);
