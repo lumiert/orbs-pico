@@ -1,27 +1,32 @@
 # Orbs Pico
 
-Firmware experimental para o **Raspberry Pi Pico (RP2040)**. O computador vê a placa como uma saída de áudio USB chamada **FM Transmitter**. A configuração deste projeto usa **87,5 MHz** e processa o áudio em **44,1 ou 48 kHz**, conforme o formato selecionado no computador.
+Firmware para Raspberry Pi Pico (RP2040) que aparece no computador como uma saída de áudio USB chamada **FM Transmitter** e transmite em FM.
 
-## Ajustar o áudio
+## Versão estável atual
 
-Abra [fm_audio_config.h](vendor/pico-playground/apps/usb_sound_card/fm_audio_config.h). O arquivo reúne os cortes do equalizador em Hz, o limiar e a taxa do compressor, o ataque e a recuperação em milissegundos, o ganho e o limite de pico. Os cortes iniciais são **60 Hz** e **18.000 Hz**. Use **0** para desativar um corte ou **1** para a taxa do compressor se quiser desativar a compressão.
-
-Para mudar a frequência do rádio, edite `FM_TRANSMITTER_TX_FREQ_BASE` em [usb_sound_card.c](vendor/pico-playground/apps/usb_sound_card/usb_sound_card.c). O valor é em Hz.
+- Portadora configurada em **87,5 MHz**.
+- Entrada USB em **44,1 kHz, PCM de 16 bits**; o áudio estéreo é convertido para mono.
+- Processamento digital está em bypass (`FM_AUDIO_BYPASS_PROCESSING 1`): filtros, compressor, loudness e limitador ficam desativados. Permanecem a mixagem para mono, o volume USB e o mute.
+- Os UF2 disponíveis estão em `dist/`. `Orbs-Pico-Bypass.uf2` é o firmware estável atual; `Orbs-Pico-Baseline.uf2` e `Orbs-Pico-Debug.uf2` são versões anteriores para comparação.
 
 ## Compilar no Windows
 
-Na raiz do repositório, abra o PowerShell e rode:
+Na raiz do repositório, rode no PowerShell:
 
 ```powershell
 .\Compilar.cmd
 ```
 
-O script baixa o **Pico SDK 2.1.0** na primeira compilação e gera **dist/Orbs-Pico.uf2**. A primeira compilação também gera a ferramenta de montagem PIO usada pelo SDK.
+O script compila em **Release** e gera `dist/Orbs-Pico.uf2`. Na primeira execução, baixa o Pico SDK 2.1.0. São necessários Git, Visual Studio Build Tools com a carga de trabalho **Desenvolvimento para desktop com C++**, CMake, Ninja, ARM GCC e `elf2uf2`. O script localiza as ferramentas instaladas pelo PlatformIO ou disponíveis no `PATH`.
 
-São necessários Git, o Visual Studio Build Tools com a carga de trabalho **Desenvolvimento para desktop com C++**, CMake, Ninja, ARM GCC e `elf2uf2`. O script encontra os pacotes nas pastas padrão do PlatformIO ou usa os programas já disponíveis no `PATH`. Se você usa um SDK ou compilador em outro local, pode indicar a pasta com `PICO_SDK_PATH` ou `PICO_TOOLCHAIN_PATH` antes de rodar o script.
+Para gravar o Pico, conecte-o segurando **BOOTSEL** e copie o UF2 para a unidade `RPI-RP2`. A placa reinicia depois da cópia.
 
-Para instalar o resultado, reconecte o Pico segurando **BOOTSEL** e copie o arquivo UF2 para a unidade **RPI-RP2**. A placa reinicia após a cópia.
+## Configuração de áudio
 
-## Código de origem
+Os parâmetros de equalização, compressor, ganho e limitador estão em [`fm_audio_config.h`](vendor/pico-playground/apps/usb_sound_card/fm_audio_config.h). Para reativar esses efeitos, altere `FM_AUDIO_BYPASS_PROCESSING` para `0` e recompile.
 
-Esta versão deriva dos projetos [pico-playground](https://github.com/kaduhi/pico-playground), [pico-extras](https://github.com/kaduhi/pico-extras) e [pico-fractional-pll](https://github.com/kaduhi/pico-fractional-pll). Os avisos de licença dos projetos estão nas respectivas pastas sob `vendor/`.
+A frequência da portadora está em [`usb_sound_card.c`](vendor/pico-playground/apps/usb_sound_card/usb_sound_card.c), na definição `FM_TRANSMITTER_TX_FREQ_BASE` (em Hz).
+
+## Origem e licenças
+
+Esta versão deriva dos projetos [pico-playground](https://github.com/kaduhi/pico-playground), [pico-extras](https://github.com/kaduhi/pico-extras) e [pico-fractional-pll](https://github.com/kaduhi/pico-fractional-pll). Os avisos de licença estão nas respectivas pastas sob `vendor/`.
