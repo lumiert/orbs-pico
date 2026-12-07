@@ -181,8 +181,13 @@ static int16_t limit_peaks(int32_t sample) {
 }
 
 int16_t fm_audio_process_frame(int16_t left, int16_t right, uint16_t volume_q15, bool mute) {
-    int32_t sample = filter_audio(((int32_t)left + right) / 2);
+    int32_t sample = ((int32_t)left + right) / 2;
     if (mute) return 0;
+
+#if FM_AUDIO_BYPASS_PROCESSING
+    return (int16_t)(((int64_t)sample * volume_q15) >> 15);
+#else
+    sample = filter_audio(sample);
 
     // Suavizar o nível antes de calcular os ganhos de compressão e compensação.
     int32_t level_q8 = (sample < 0 ? -sample : sample) * 256;
@@ -195,4 +200,5 @@ int16_t fm_audio_process_frame(int16_t left, int16_t right, uint16_t volume_q15,
     int32_t scaled = ((int64_t)compressed * makeup_gain(envelope)) >> 15;
     scaled = ((int64_t)scaled * volume_q15) >> 15;
     return limit_peaks(scaled);
+#endif
 }

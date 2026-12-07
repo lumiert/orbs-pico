@@ -24,4 +24,8 @@
 #define FM_AUDIO_LIMITER_START_PERCENT      50
 #define FM_AUDIO_LIMITER_CEILING_PERCENT   100
 
+// Diagnóstico: contorna filtros, compressor, makeup gain e limitador.
+// Mantém apenas a mixagem estéreo para mono, volume do sistema e mute.
+#define FM_AUDIO_BYPASS_PROCESSING           1
+
 #endif

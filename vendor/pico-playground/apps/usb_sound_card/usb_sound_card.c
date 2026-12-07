@@ -72,7 +72,7 @@ struct audio_device_config {
         USB_Audio_StdDescriptor_Interface_AS_t streaming;
         struct __packed {
             USB_Audio_StdDescriptor_Format_t core;
-            USB_Audio_SampleFreq_t freqs[2];
+            USB_Audio_SampleFreq_t freqs[1];
         } format;
     } as_audio;
     struct __packed {
@@ -190,8 +190,7 @@ static const struct audio_device_config audio_device_config = {
                                 .bSampleFrequencyType = count_of(audio_device_config.as_audio.format.freqs),
                         },
                         .freqs = {
-                                AUDIO_SAMPLE_FREQ(44100),
-                                AUDIO_SAMPLE_FREQ(48000)
+                                AUDIO_SAMPLE_FREQ(44100)
                         },
                 },
         },
@@ -448,7 +447,6 @@ extern uint32_t g_current_sample_freq;
 static void _audio_reconfigure() {
     switch (audio_state.freq) {
         case 44100:
-        case 48000:
             break;
         default:
             audio_state.freq = 44100;
