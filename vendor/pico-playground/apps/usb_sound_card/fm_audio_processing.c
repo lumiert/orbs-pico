@@ -14,43 +14,49 @@ _Static_assert(FM_AUDIO_COMPRESSOR_RATIO >= 1 && FM_AUDIO_COMPRESSOR_RATIO <= 20
 _Static_assert(FM_AUDIO_COMPRESSOR_ATTACK_MS >= 1 && FM_AUDIO_COMPRESSOR_ATTACK_MS <= 500
                && FM_AUDIO_COMPRESSOR_RELEASE_MS >= 1 && FM_AUDIO_COMPRESSOR_RELEASE_MS <= 700,
                "Attack must be 1 to 500 ms and release 1 to 700 ms");
-_Static_assert(FM_AUDIO_MAKEUP_MAX_DB >= 0 && FM_AUDIO_MAKEUP_MAX_DB <= 12
-               && FM_AUDIO_MAKEUP_START_DBFS >= -90
-               && FM_AUDIO_MAKEUP_START_DBFS < FM_AUDIO_MAKEUP_FULL_DBFS
-               && FM_AUDIO_MAKEUP_FULL_DBFS <= -6,
-               "Makeup gain must be 0 to 12 dB with an increasing ramp from -90 to -6 dBFS");
-_Static_assert(FM_AUDIO_LIMITER_START_PERCENT >= 0
-               && FM_AUDIO_LIMITER_START_PERCENT < FM_AUDIO_LIMITER_CEILING_PERCENT
-               && FM_AUDIO_LIMITER_CEILING_PERCENT <= 100,
-               "Limiter start must be below its ceiling, in percent of full scale");
+_Static_assert(FM_AUDIO_PRE_LOUDNESS_GAIN_DB >= 0
+               && FM_AUDIO_PRE_LOUDNESS_GAIN_DB <= 18,
+               "Pre-loudness gain must be 0 to 18 dB");
+_Static_assert(FM_AUDIO_LOUDNESS_GAIN_DB >= 0
+               && FM_AUDIO_LOUDNESS_GAIN_DB <= 24,
+               "Loudness gain must be 0 to 24 dB");
+_Static_assert(FM_AUDIO_LOUDNESS_CEILING_DBFS >= -6.0
+               && FM_AUDIO_LOUDNESS_CEILING_DBFS <= 0.0,
+               "Loudness ceiling must be -6 to 0 dBFS");
+_Static_assert(FM_AUDIO_LOUDNESS_RELEASE_MS >= 10
+               && FM_AUDIO_LOUDNESS_RELEASE_MS <= 5000,
+               "Loudness release must be 10 to 5000 ms");
+_Static_assert(FM_AUDIO_LOUDNESS_ARC == 0 || FM_AUDIO_LOUDNESS_ARC == 1,
+               "ARC must be 0 or 1");
 
 enum {
     UNITY_Q15 = 32768,
     UNITY_Q14 = 16384,
     FIR_TAPS = 47,
     CURVE_POINTS = (12 - FM_AUDIO_COMPRESSOR_THRESHOLD_DBFS + 2) / 3 + 1,
-    LIMITER_START = UNITY_Q15 * FM_AUDIO_LIMITER_START_PERCENT / 100,
-    LIMITER_CEILING = UNITY_Q15 * FM_AUDIO_LIMITER_CEILING_PERCENT / 100,
-    LIMITER_WIDTH = 2 * (LIMITER_CEILING - LIMITER_START),
 };
 
 typedef struct {
     int32_t highpass;
     int32_t attack;
     int32_t release;
+    int32_t limiter_release;
+    int32_t limiter_arc_release;
     int16_t lowpass_q14[FIR_TAPS];
 } FilterCoefficients;
 
 static FilterCoefficients coefficients_44100, coefficients_48000;
 static const FilterCoefficients *coefficients = &coefficients_44100;
 static int32_t dc_q15, compressor_envelope_q8;
+static int32_t pre_loudness_gain_q15, maximizer_gain_q15;
+static int32_t limiter_gain_q15, limiter_ceiling_q15;
+static int32_t limiter_arc_threshold_gain_q15;
+static int32_t limiter_gain_table_q15[256];
 
 static struct {
     int32_t amplitude;
     int32_t gain_q15;
 } compressor_curve[CURVE_POINTS];
-
-static int32_t makeup_start, makeup_full, makeup_max_q15;
 
 static int16_t history[2 * FIR_TAPS];
 static unsigned history_index;
@@ -95,6 +101,8 @@ static void configure_filters(FilterCoefficients *filter, uint32_t rate) {
     filter->highpass = smoothing_coefficient(6.283185307179586 * FM_AUDIO_HIGHPASS_HZ / rate);
     filter->attack = smoothing_coefficient(1000.0 / rate / FM_AUDIO_COMPRESSOR_ATTACK_MS);
     filter->release = smoothing_coefficient(1000.0 / rate / FM_AUDIO_COMPRESSOR_RELEASE_MS);
+    filter->limiter_release = smoothing_coefficient(1000.0 / rate / FM_AUDIO_LOUDNESS_RELEASE_MS);
+    filter->limiter_arc_release = smoothing_coefficient(1000.0 / rate / 250.0);
     build_lowpass(filter->lowpass_q14, rate);
 }
 
@@ -109,15 +117,21 @@ void fm_audio_processing_init(void) {
         compressor_curve[i].amplitude = db_to_q15(input_db);
         compressor_curve[i].gain_q15 = db_to_q15(gain_db);
     }
-    makeup_start = db_to_q15(FM_AUDIO_MAKEUP_START_DBFS);
-    makeup_full = db_to_q15(FM_AUDIO_MAKEUP_FULL_DBFS);
-    makeup_max_q15 = db_to_q15(FM_AUDIO_MAKEUP_MAX_DB);
+    pre_loudness_gain_q15 = db_to_q15(FM_AUDIO_PRE_LOUDNESS_GAIN_DB);
+    maximizer_gain_q15 = db_to_q15(FM_AUDIO_LOUDNESS_GAIN_DB);
+    limiter_ceiling_q15 = db_to_q15(FM_AUDIO_LOUDNESS_CEILING_DBFS);
+    for (unsigned i = 0; i < sizeof(limiter_gain_table_q15) / sizeof(limiter_gain_table_q15[0]); ++i) {
+        uint32_t normalized = (uint32_t)limiter_ceiling_q15 + (i << 7u);
+        limiter_gain_table_q15[i] = (int32_t)(((int64_t)limiter_ceiling_q15 << 15u) / normalized);
+    }
+    limiter_arc_threshold_gain_q15 = db_to_q15(-3.0);
 }
 
 void fm_audio_processing_reset(uint32_t sample_rate) {
     coefficients = sample_rate == 48000 ? &coefficients_48000 : &coefficients_44100;
     dc_q15 = 0;
     compressor_envelope_q8 = 0;
+    limiter_gain_q15 = UNITY_Q15;
     memset(history, 0, sizeof(history));
     history_index = 0;
 }
@@ -161,23 +175,42 @@ static int32_t compressor_gain(int32_t envelope) {
     return compressor_curve[CURVE_POINTS - 1].gain_q15;
 }
 
-static int32_t makeup_gain(int32_t envelope) {
-    if (envelope <= makeup_start) return UNITY_Q15;
-    if (envelope >= makeup_full) return makeup_max_q15;
-    return UNITY_Q15 + (envelope - makeup_start) * (makeup_max_q15 - UNITY_Q15)
-                     / (makeup_full - makeup_start);
-}
-
 static int16_t limit_peaks(int32_t sample) {
     int32_t magnitude = sample < 0 ? -sample : sample;
-    if (magnitude > LIMITER_START) {
-        int32_t excess = magnitude - LIMITER_START;
-        if (excess > LIMITER_WIDTH) excess = LIMITER_WIDTH;
-        magnitude = LIMITER_START + excess
-                  - (int32_t)((int64_t)excess * excess / (2 * LIMITER_WIDTH));
+    int32_t required_gain = UNITY_Q15;
+    if (magnitude > limiter_ceiling_q15) {
+        // Normalize the level and use a startup-built reciprocal table. This
+        // avoids 64-bit division in the 44.1 kHz USB audio path.
+        uint32_t normalized = (uint32_t)magnitude;
+        unsigned scale = 0;
+        uint32_t twice_ceiling = (uint32_t)limiter_ceiling_q15 * 2u;
+        while (normalized >= twice_ceiling) {
+            normalized = (normalized + 1u) >> 1u;
+            ++scale;
+        }
+        unsigned index = (normalized - (uint32_t)limiter_ceiling_q15) >> 7u;
+        if (index > 255u) index = 255u;
+        required_gain = limiter_gain_table_q15[index] >> scale;
     }
-    if (magnitude > INT16_MAX) magnitude = INT16_MAX;
-    return (int16_t)(sample < 0 ? -magnitude : magnitude);
+    if (required_gain < limiter_gain_q15) {
+        // Ataque imediato mantém o teto sem look-ahead.
+        limiter_gain_q15 = required_gain;
+    } else {
+#if FM_AUDIO_LOUDNESS_ARC
+        // ARC aproximado: reduções pequenas recuperam mais rápido; reduções
+        // profundas usam o release principal de 1 s.
+        int32_t release = limiter_gain_q15 >= limiter_arc_threshold_gain_q15
+                        ? coefficients->limiter_arc_release
+                        : coefficients->limiter_release;
+#else
+        int32_t release = coefficients->limiter_release;
+#endif
+        limiter_gain_q15 += (int32_t)(((int64_t)(UNITY_Q15 - limiter_gain_q15) * release) >> 15);
+    }
+    int32_t limited = (int32_t)(((int64_t)sample * limiter_gain_q15) >> 15);
+    if (limited > limiter_ceiling_q15) limited = limiter_ceiling_q15;
+    if (limited < -limiter_ceiling_q15) limited = -limiter_ceiling_q15;
+    return (int16_t)limited;
 }
 
 int16_t fm_audio_process_frame(int16_t left, int16_t right, uint16_t volume_q15, bool mute) {
@@ -188,7 +221,7 @@ int16_t fm_audio_process_frame(int16_t left, int16_t right, uint16_t volume_q15,
     sample = filter_audio(sample);
 #endif
 
-#if !FM_AUDIO_BYPASS_COMPRESSOR || !FM_AUDIO_BYPASS_LOUDNESS
+#if !FM_AUDIO_BYPASS_COMPRESSOR
     // Suavizar o nível antes de calcular os ganhos de compressão e compensação.
     int32_t level_q8 = (sample < 0 ? -sample : sample) * 256;
     int32_t difference = level_q8 - compressor_envelope_q8;
@@ -201,8 +234,10 @@ int16_t fm_audio_process_frame(int16_t left, int16_t right, uint16_t volume_q15,
     sample = ((int64_t)sample * compressor_gain(envelope)) >> 15;
 #endif
 
+    sample = ((int64_t)sample * pre_loudness_gain_q15) >> 15;
+
 #if !FM_AUDIO_BYPASS_LOUDNESS
-    sample = ((int64_t)sample * makeup_gain(envelope)) >> 15;
+    sample = ((int64_t)sample * maximizer_gain_q15) >> 15;
 #endif
 
     int32_t scaled = ((int64_t)sample * volume_q15) >> 15;

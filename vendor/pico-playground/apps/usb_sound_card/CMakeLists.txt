@@ -40,6 +40,15 @@ if (TARGET pico_audio_fm_transmitter)
         message(FATAL_ERROR "FM_AUDIO_SAMPLE_RATE must be an integer in fm_audio_config.h")
     endif()
 
+    file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/fm_audio_config.h" FM_AUDIO_PEAK_DEVIATION_LINE
+         REGEX "^#[ \t]*define[ \t]+FM_AUDIO_PEAK_DEVIATION_HZ[ \t]+[0-9]+")
+    string(REGEX MATCH "[0-9]+" FM_AUDIO_PEAK_DEVIATION_HZ "${FM_AUDIO_PEAK_DEVIATION_LINE}")
+    if (NOT FM_AUDIO_PEAK_DEVIATION_HZ OR FM_AUDIO_PEAK_DEVIATION_HZ GREATER 75000)
+        message(FATAL_ERROR "FM_AUDIO_PEAK_DEVIATION_HZ must be an integer from 1 to 75000")
+    endif()
+    target_compile_definitions(pico_audio_fm_transmitter INTERFACE
+            FM_PEAK_DEVIATION_HZ=${FM_AUDIO_PEAK_DEVIATION_HZ})
+
     add_executable(usb_sound_card_fm_transmitter
             usb_sound_card.c
             fm_audio_processing.c

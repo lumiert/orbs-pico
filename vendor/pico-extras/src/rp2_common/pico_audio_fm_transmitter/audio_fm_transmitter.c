@@ -254,7 +254,9 @@ static int32_t next_audio_sample(void) {
 
 static uint32_t g_transmit_freq_base_hz = 87900000;
 
+#ifndef FM_PEAK_DEVIATION_HZ
 #define FM_PEAK_DEVIATION_HZ 30000
+#endif
 
 static void __isr __time_critical_func(pwm_wrap_callback)()
 {

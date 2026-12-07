@@ -4,10 +4,10 @@ Firmware para Raspberry Pi Pico (RP2040) que aparece no computador como uma saí
 
 ## Versão estável atual
 
-- Portadora configurada em **87,5 MHz**.
+- Portadora configurada em **87,5 MHz**, com desvio máximo de modulação ajustado para **±75 kHz**.
 - Entrada USB em **44,1 kHz, PCM de 16 bits**; o áudio estéreo é convertido para mono.
-- Apenas o loudness está habilitado. Filtros, compressor e limitador estão em bypass; permanecem a mixagem para mono, o volume USB e o mute.
-- Os UF2 disponíveis estão em `dist/`. `Orbs-Pico-LoudnessOnly.uf2` é o firmware atual, com apenas loudness habilitado. `Orbs-Pico-Bypass.uf2` mantém o bypass completo; `Orbs-Pico-Baseline.uf2` e `Orbs-Pico-Debug.uf2` são versões anteriores para comparação.
+- O maximizador estilo L2 está habilitado: pré-ganho de +9 dB, ganho do maximizador de +18 dB, teto de −1 dBFS, release de 1 s e ARC aproximado. O passa-baixas FIR e o compressor ficam em bypass para reduzir o trabalho por amostra. O nível final depende do áudio de entrada e não é uma normalização LUFS integrada exata.
+- Os UF2 disponíveis estão em `dist/`. `Orbs-Pico-LoudnessOnly.uf2` é o firmware atual, com o maximizador e seu limitador de teto habilitados. `Orbs-Pico-Bypass.uf2` mantém o bypass completo; `Orbs-Pico-Baseline.uf2` e `Orbs-Pico-Debug.uf2` são versões anteriores para comparação.
 
 ## Compilar no Windows
 
@@ -23,7 +23,7 @@ Para gravar o Pico, conecte-o segurando **BOOTSEL** e copie o UF2 para a unidade
 
 ## Configuração de áudio
 
-Taxa de amostragem, frequência da portadora e parâmetros de equalização, compressor, loudness e limitador estão em [`fm_audio_config.h`](vendor/pico-playground/apps/usb_sound_card/fm_audio_config.h). Cada efeito tem seu próprio `FM_AUDIO_BYPASS_*`: use `1` para contornar e `0` para habilitar. Recompile após alterar a configuração.
+Taxa de amostragem, frequência da portadora e parâmetros de equalização, compressor e maximizador estão em [`fm_audio_config.h`](vendor/pico-playground/apps/usb_sound_card/fm_audio_config.h). Cada efeito tem seu próprio `FM_AUDIO_BYPASS_*`: use `1` para contornar e `0` para habilitar. Recompile após alterar a configuração.
 
 ## Origem e licenças
 
