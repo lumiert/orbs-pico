@@ -311,8 +311,10 @@ static void _as_sync_packet(struct usb_endpoint *ep) {
     assert(buffer->data_max >= 3);
     buffer->data_len = 3;
 
+    // UAC1 feedback in 10.14 frames per millisecond.
+    // The FM sample queue compensates residual clock differences locally.
 #if USE_AUDIO_FM_TRANSMITTER
-    uint feedback = audio_fm_transmitter_feedback(audio_state.freq);
+    uint feedback = ((audio_state.freq << 14u) + 500u) / 1000u;
 #else
     uint feedback = (audio_state.freq << 14u) / 1000u;
 #endif

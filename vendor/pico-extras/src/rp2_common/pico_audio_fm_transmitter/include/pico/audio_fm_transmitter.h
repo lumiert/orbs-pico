@@ -165,7 +165,6 @@ extern bool audio_fm_transmitter_default_connect(audio_buffer_pool_t *producer_p
  * \param enable true to enable the FM Transmitter audio, false to disable
  */
 void audio_fm_transmitter_reset_stream(uint32_t rate);
-uint32_t audio_fm_transmitter_feedback(uint32_t rate);
 void audio_fm_transmitter_submit(const int16_t *samples, uint32_t count);
 
 extern void audio_fm_transmitter_set_enabled(bool enabled);

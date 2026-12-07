@@ -177,10 +177,21 @@ static void __isr __time_critical_func(audio_fm_transmitter_dma_irq_handler)()
 #endif
 }
 
-// USB and PWM interrupts run on core 0. Keep samples until the PWM consumes them.
-enum { FIFO_SIZE = 1024, PREFILL = 288 };
+// USB publishes complete packets. PWM is the sole reader and runs at a fixed sample rate.
+enum {
+    FIFO_SIZE = 2048,
+    PREFILL = 512,
+    FADE_SAMPLES = 64,
+    PHASE_ONE = 65536,
+    MAX_RATE_TRIM = 512,
+};
 static int16_t fifo[FIFO_SIZE];
 static volatile uint32_t read_pos, write_pos;
+static volatile uint32_t step_q16 = PHASE_ONE;
+static int32_t fill_average_q8 = PREFILL * 256;
+static uint32_t phase_q16;
+static int32_t last_sample;
+static unsigned fade;
 static bool playing;
 static unsigned period_remainder;
 
@@ -188,31 +199,59 @@ void audio_fm_transmitter_reset_stream(uint32_t rate) {
     uint32_t irq_state = save_and_disable_interrupts();
     g_current_sample_freq = rate;
     write_pos = read_pos = 0;
+    step_q16 = PHASE_ONE;
+    fill_average_q8 = PREFILL * 256;
+    phase_q16 = 0;
+    last_sample = 0;
+    fade = 0;
     playing = false;
     period_remainder = 0;
     restore_interrupts(irq_state);
 }
 
 void audio_fm_transmitter_submit(const int16_t *samples, uint32_t count) {
-    // Only the USB producer writes write_pos. Publish after copying the whole packet.
-    uint32_t start = write_pos;
-    if (count > FIFO_SIZE - (start - read_pos)) return;
+    const uint32_t start = write_pos;
+    const uint32_t fill = start - read_pos;
+    if (count > FIFO_SIZE - fill) return;
     for (uint32_t i = 0; i < count; ++i)
         fifo[(start + i) & (FIFO_SIZE - 1)] = samples[i];
     __dmb();
     write_pos = start + count;
+
+    // Average roughly 64 ms of queue measurements so USB packet timing
+    // cannot directly change the audio rate. Only trim clock drift.
+    const int32_t fill_q8 = (int32_t)(fill + count) * 256;
+    fill_average_q8 += (fill_q8 - fill_average_q8) / 64;
+    int32_t trim = (fill_average_q8 - PREFILL * 256) / 128;
+    if (trim > MAX_RATE_TRIM) trim = MAX_RATE_TRIM;
+    if (trim < -MAX_RATE_TRIM) trim = -MAX_RATE_TRIM;
+    step_q16 = PHASE_ONE + trim;
 }
 
-uint32_t audio_fm_transmitter_feedback(uint32_t rate) {
-    uint32_t irq_state = save_and_disable_interrupts();
-    int32_t error = PREFILL - (int32_t)(write_pos - read_pos);
-    restore_interrupts(irq_state);
-    // USB feedback is frames per millisecond in 10.14 format.
-    // Bound corrections to 0.125 frame/ms, including during startup.
-    if (error > 64) error = 64;
-    if (error < -64) error = -64;
-    return (int32_t)((rate << 14) / 1000) + error * 32;
+static int32_t next_audio_sample(void) {
+    const uint32_t fill = write_pos - read_pos;
+    if (fill < 2) playing = false;
+    if (!playing) {
+        if (fade) {
+            --fade;
+            return last_sample * (int32_t)fade / FADE_SAMPLES;
+        }
+        if (fill < PREFILL) return 0;
+        playing = true;
+        phase_q16 = 0;
+    }
+
+    int32_t first = fifo[read_pos & (FIFO_SIZE - 1)];
+    int32_t second = fifo[(read_pos + 1) & (FIFO_SIZE - 1)];
+    // Q15 interpolation keeps the product of two int16 samples in int32.
+    last_sample = first + (((second - first) * (int32_t)(phase_q16 >> 1)) >> 15);
+    uint32_t phase = phase_q16 + step_q16;
+    read_pos += phase >> 16;
+    phase_q16 = phase & (PHASE_ONE - 1);
+    if (fade < FADE_SAMPLES) ++fade;
+    return last_sample * (int32_t)fade / FADE_SAMPLES;
 }
+
 static uint32_t g_transmit_freq_base_hz = 87900000;
 
 #define FM_PEAK_DEVIATION_HZ 30000
@@ -221,10 +260,6 @@ static void __isr __time_critical_func(pwm_wrap_callback)()
 {
     pwm_clear_irq(1);
 
-    int32_t deviation = 0;
-    uint32_t fill = write_pos - read_pos;
-    if (!fill) playing = false;
-    if (fill >= PREFILL) playing = true;
     // Fixed audio clock independent of USB queue depth.
     // 48 MHz / 44100 = 1088 + 64/147 ticks per sample.
     uint32_t ticks = 1000;
@@ -237,10 +272,7 @@ static void __isr __time_critical_func(pwm_wrap_callback)()
         }
     }
     pwm_set_wrap(1, ticks - 1);
-    if (playing) {
-        int16_t sample = fifo[read_pos++ & (FIFO_SIZE - 1)];
-        deviation = ((int32_t)sample * FM_PEAK_DEVIATION_HZ) >> 15;
-    }
+    int32_t deviation = (next_audio_sample() * FM_PEAK_DEVIATION_HZ) >> 15;
     pico_fractional_pll_set_freq_u32(g_transmit_freq_base_hz + deviation);
 }
 
