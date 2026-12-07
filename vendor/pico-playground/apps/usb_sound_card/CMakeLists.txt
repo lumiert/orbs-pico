@@ -33,14 +33,20 @@ endif()
 if (TARGET pico_audio_fm_transmitter)
     PROJECT(usb_sound_card_fm_transmitter)
 
+    file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/fm_audio_config.h" FM_AUDIO_SAMPLE_RATE_LINE
+         REGEX "^#[ \t]*define[ \t]+FM_AUDIO_SAMPLE_RATE[ \t]+[0-9]+")
+    string(REGEX MATCH "[0-9]+" FM_AUDIO_SAMPLE_RATE "${FM_AUDIO_SAMPLE_RATE_LINE}")
+    if (NOT FM_AUDIO_SAMPLE_RATE)
+        message(FATAL_ERROR "FM_AUDIO_SAMPLE_RATE must be an integer in fm_audio_config.h")
+    endif()
+
     add_executable(usb_sound_card_fm_transmitter
             usb_sound_card.c
             fm_audio_processing.c
             )
 
     target_compile_definitions(usb_sound_card_fm_transmitter PRIVATE
-            # AUDIO_FREQ_MAX=24000
-            AUDIO_FREQ_MAX=44100
+            AUDIO_FREQ_MAX=${FM_AUDIO_SAMPLE_RATE}
 
             # ours are zero based, so say so
             PICO_USBDEV_USE_ZERO_BASED_INTERFACES=1

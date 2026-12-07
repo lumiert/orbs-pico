@@ -20,10 +20,7 @@
 #include "pico/multicore.h"
 #include "hardware/clocks.h"
 #include "lufa/AudioClassCommon.h"
-
-#if USE_AUDIO_FM_TRANSMITTER
-#define FM_TRANSMITTER_TX_FREQ_BASE 87500000   // 87.5 MHz
-#endif
+#include "fm_audio_config.h"
 
 // todo forget why this is using core 1 for sound: presumably not necessary
 // todo noop when muted
@@ -190,7 +187,7 @@ static const struct audio_device_config audio_device_config = {
                                 .bSampleFrequencyType = count_of(audio_device_config.as_audio.format.freqs),
                         },
                         .freqs = {
-                                AUDIO_SAMPLE_FREQ(44100)
+                                AUDIO_SAMPLE_FREQ(FM_AUDIO_SAMPLE_RATE)
                         },
                 },
         },
@@ -446,10 +443,10 @@ extern uint32_t g_current_sample_freq;
 
 static void _audio_reconfigure() {
     switch (audio_state.freq) {
-        case 44100:
+        case FM_AUDIO_SAMPLE_RATE:
             break;
         default:
-            audio_state.freq = 44100;
+            audio_state.freq = FM_AUDIO_SAMPLE_RATE;
     }
     // todo hack overwriting const
     ((struct audio_format *) producer_pool->format)->sample_freq = audio_state.freq;
@@ -677,8 +674,7 @@ int main(void) {
 #elif USE_AUDIO_FM_TRANSMITTER
     static audio_format_t audio_format = {
             .format = AUDIO_BUFFER_FORMAT_PCM_S16,
-            .sample_freq = 24000,
-            // .sample_freq = 22058,
+            .sample_freq = FM_AUDIO_SAMPLE_RATE,
             .channel_count = 1,
     };
 
@@ -691,7 +687,8 @@ int main(void) {
     bool __unused ok;
 
     const struct audio_format *output_format;
-    output_format = audio_fm_transmitter_setup(&audio_format, -1, &default_mono_channel_config, FM_TRANSMITTER_TX_FREQ_BASE);
+    output_format = audio_fm_transmitter_setup(&audio_format, -1, &default_mono_channel_config,
+                                               FM_TRANSMITTER_TX_FREQ_BASE_HZ);
     if (!output_format) {
         panic("PicoAudio: Unable to open audio device.\n");
     }

@@ -184,21 +184,31 @@ int16_t fm_audio_process_frame(int16_t left, int16_t right, uint16_t volume_q15,
     int32_t sample = ((int32_t)left + right) / 2;
     if (mute) return 0;
 
-#if FM_AUDIO_BYPASS_PROCESSING
-    return (int16_t)(((int64_t)sample * volume_q15) >> 15);
-#else
+#if !FM_AUDIO_BYPASS_FILTERS
     sample = filter_audio(sample);
+#endif
 
+#if !FM_AUDIO_BYPASS_COMPRESSOR || !FM_AUDIO_BYPASS_LOUDNESS
     // Suavizar o nível antes de calcular os ganhos de compressão e compensação.
     int32_t level_q8 = (sample < 0 ? -sample : sample) * 256;
     int32_t difference = level_q8 - compressor_envelope_q8;
     int32_t coefficient = difference > 0 ? coefficients->attack : coefficients->release;
     compressor_envelope_q8 += ((int64_t)difference * coefficient) >> 15;
     int32_t envelope = compressor_envelope_q8 >> 8;
+#endif
 
-    int32_t compressed = ((int64_t)sample * compressor_gain(envelope)) >> 15;
-    int32_t scaled = ((int64_t)compressed * makeup_gain(envelope)) >> 15;
-    scaled = ((int64_t)scaled * volume_q15) >> 15;
+#if !FM_AUDIO_BYPASS_COMPRESSOR
+    sample = ((int64_t)sample * compressor_gain(envelope)) >> 15;
+#endif
+
+#if !FM_AUDIO_BYPASS_LOUDNESS
+    sample = ((int64_t)sample * makeup_gain(envelope)) >> 15;
+#endif
+
+    int32_t scaled = ((int64_t)sample * volume_q15) >> 15;
+#if FM_AUDIO_BYPASS_LIMITER
+    return (int16_t)scaled;
+#else
     return limit_peaks(scaled);
 #endif
 }
